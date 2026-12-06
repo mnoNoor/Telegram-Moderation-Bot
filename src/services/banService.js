@@ -154,29 +154,47 @@ const notifySuperAdmins = async (ctx, message, replyMarkup) => {
   }
 };
 
-const banUser = async (
-  ctx,
-  {
-    reason,
-    matchedWord,
-    matchedNumber,
-    extra,
-    skipDelete = false,
-    targetUser = null,
-  },
-) => {
-  const user = targetUser || ctx.from;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const deleteMessageSafe = async (ctx, messageId, attempts = 3) => {
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      await ctx.telegram.deleteMessage(ctx.chat.id, messageId);
+      return true;
+    } catch (error) {
+      const desc = error.description || error.message || "";
+
+      if (/message to delete not found/i.test(desc)) return true;
+
+      console.error(
+        `deleteMessage failed (try ${i}/${attempts}, msg ${messageId}): ${desc}`,
+      );
+
+      const retryAfter = error.parameters?.retry_after;
+      await sleep(retryAfter ? retryAfter * 1000 : 400 * i);
+    }
+  }
+  return false;
+};
+
+const banJobs = new Map();
+const BAN_MEMORY_MS = 2 * 60 * 1000;
+
+const performBan = async (
+  ctx,
+  user,
+  { reason, matchedWord, matchedNumber, extra },
+  shouldDelete,
+  messageId,
+) => {
   if (await isExempt(ctx, user)) {
     const id = user?.id ?? "anonymous";
     console.log(`⏭️ Skip ban — ${id} is exempt (${reason})`);
-    return;
+    return false;
   }
 
-  if (!skipDelete && !targetUser) {
-    try {
-      await ctx.deleteMessage();
-    } catch (_) {}
+  if (shouldDelete && messageId) {
+    await deleteMessageSafe(ctx, messageId);
   }
 
   try {
@@ -185,7 +203,7 @@ const banUser = async (
     });
   } catch (error) {
     console.error(`Failed to ban ${user.id}:`, error.message);
-    return;
+    return false;
   }
 
   const username = user.username ? `@${user.username}` : "no-username";
@@ -204,7 +222,39 @@ const banUser = async (
     extra,
   });
 
-  await notifySuperAdmins(ctx, text, keyboard);
+  notifySuperAdmins(ctx, text, keyboard);
+  return true;
+};
+
+const banUser = async (ctx, options = {}) => {
+  const { skipDelete = false, targetUser = null } = options;
+
+  const user = targetUser || ctx.from;
+  const key = `${ctx.chat.id}:${user?.id}`;
+  const shouldDelete = !skipDelete && !targetUser;
+  const messageId = ctx.message?.message_id;
+
+  const running = banJobs.get(key);
+  if (running && (await running)) {
+    if (shouldDelete && messageId) await deleteMessageSafe(ctx, messageId);
+    return;
+  }
+
+  const job = performBan(ctx, user, options, shouldDelete, messageId).catch(
+    (error) => {
+      console.error(`banUser failed (${key}):`, error);
+      return false;
+    },
+  );
+  banJobs.set(key, job);
+
+  const banned = await job;
+  if (banned) {
+    const timer = setTimeout(() => banJobs.delete(key), BAN_MEMORY_MS);
+    if (timer.unref) timer.unref();
+  } else {
+    banJobs.delete(key);
+  }
 };
 
 module.exports = { banUser, isExempt };
